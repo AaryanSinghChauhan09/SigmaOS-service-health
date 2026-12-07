@@ -1,240 +1,298 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-service-health: service health component model.
+//! SigmaOS-service-health: systemd service health monitoring.
 //!
-//! Real implementation: healths, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! - `systemctl is-system-running` → overall state
+//!   (running/degraded/starting/maintenance/offline/initializing).
+//! - `systemctl --failed` → failed unit list.
+//! - `systemctl show <unit> -p …` → per-unit health: ActiveState,
+//!   SubState, Result, NRestarts, ExecMainStatus, ActiveEnterTimestamp.
+//! - Health scoring: classify units as ok/degraded/failed/starting.
+//!
+//! Env: `SIGMAOS_SYSTEMCTL`.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::io;
+use std::process::Command;
 
+fn systemctl_bin() -> String {
+    std::env::var("SIGMAOS_SYSTEMCTL").unwrap_or_else(|_| "systemctl".into())
+}
+
+fn run(args: &[&str]) -> io::Result<std::process::Output> {
+    Command::new(systemctl_bin()).args(args).output()
+}
+
+/// Overall system state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemState {
+    /// Everything's fine.
+    Running,
+    /// Some unit failed but system usable.
+    Degraded,
+    /// Still booting.
+    Starting,
+    /// Emergency/maintenance mode.
+    Maintenance,
+    /// systemd not running as PID1.
+    Offline,
+    /// Early boot.
+    Initializing,
+    /// Unknown/other.
+    Unknown,
+}
+
+impl SystemState {
+    /// Parse `is-system-running` output (may exit nonzero for
+    /// degraded/starting — output is authoritative).
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "running" => Self::Running,
+            "degraded" => Self::Degraded,
+            "starting" => Self::Starting,
+            "maintenance" => Self::Maintenance,
+            "offline" => Self::Offline,
+            "initializing" => Self::Initializing,
+            _ => Self::Unknown,
+        }
+    }
+    /// Whether this state is "healthy enough".
+    pub fn is_ok(self) -> bool {
+        matches!(self, Self::Running | Self::Degraded)
+    }
+}
+
+/// Query overall state.
+pub fn system_state() -> io::Result<SystemState> {
+    // is-system-running exits 0 only for "running"; others nonzero —
+    // still read stdout.
+    let out = run(&["is-system-running", "--no-pager"])?;
+    Ok(SystemState::parse(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// A failed unit row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Health {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+pub struct FailedUnit {
+    /// Unit name.
+    pub unit: String,
+    /// LOAD state.
+    pub load: String,
+    /// ACTIVE state.
+    pub active: String,
+    /// SUB state.
+    pub sub: String,
+    /// Description.
+    pub description: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// `systemctl --failed` parse (with ● marker handling).
+pub fn failed_units() -> io::Result<Vec<FailedUnit>> {
+    let out = run(&["--failed", "--no-pager", "--no-legend"])?;
+    if !out.status.success() && out.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(parse_unit_table(&String::from_utf8_lossy(&out.stdout)))
 }
 
-#[derive(Debug)]
-pub enum ServiceHealthError {
-    EmptyHealthName,
-    DuplicateHealth(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+/// Parse `list-units`-style table: UNIT LOAD ACTIVE SUB DESC…
+pub fn parse_unit_table(out: &str) -> Vec<FailedUnit> {
+    let mut v = Vec::new();
+    for line in out.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("UNIT") {
+            continue;
+        }
+        // strip leading ● marker
+        let t = t.trim_start_matches('●').trim_start();
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        v.push(FailedUnit {
+            unit: parts[0].to_string(),
+            load: parts[1].to_string(),
+            active: parts[2].to_string(),
+            sub: parts[3].to_string(),
+            description: parts[4..].join(" "),
+        });
+    }
+    v
 }
 
-impl fmt::Display for ServiceHealthError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyHealthName => write!(f, "health name must not be empty"),
-            Self::DuplicateHealth(id) => write!(f, "duplicate health {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Per-unit health snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct UnitHealth {
+    /// Unit name.
+    pub unit: String,
+    /// ActiveState (active/inactive/failed/activating…).
+    pub active_state: String,
+    /// SubState (running/exited/dead/auto-restart…).
+    pub sub_state: String,
+    /// Result (success/exit-code/signal/timeout…).
+    pub result: String,
+    /// Restart counter.
+    pub n_restarts: u32,
+    /// ExecMainStatus (exit code).
+    pub exec_main_status: i32,
+    /// Unit file state.
+    pub unit_file_state: String,
+    /// ActiveEnterTimestampMonotonic (µs).
+    pub active_enter_mono: u64,
+}
+
+impl UnitHealth {
+    /// Classify health.
+    pub fn class(&self) -> HealthClass {
+        if self.active_state == "failed"
+            || self.result != "success"
+                && !self.result.is_empty()
+                && self.active_state == "inactive"
+        {
+            return HealthClass::Failed;
+        }
+        match self.active_state.as_str() {
+            "active" => match self.sub_state.as_str() {
+                "running" | "exited" | "listening" => HealthClass::Ok,
+                "auto-restart" | "activating" => HealthClass::Starting,
+                _ => HealthClass::Degraded,
+            },
+            "activating" | "reloading" => HealthClass::Starting,
+            "inactive" | "dead" => HealthClass::Inactive,
+            "failed" => HealthClass::Failed,
+            _ => HealthClass::Unknown,
         }
     }
 }
 
-impl std::error::Error for ServiceHealthError {}
-
-pub struct ServiceHealth {
-    pub name: String,
-    healths: BTreeMap<String, Health>,
-    events: BTreeMap<String, Event>,
+/// Health classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HealthClass {
+    /// Running fine.
+    Ok,
+    /// Active but unusual substate.
+    Degraded,
+    /// Failed.
+    Failed,
+    /// Starting/activating.
+    Starting,
+    /// Inactive (may be normal for oneshot/socket-activated).
+    Inactive,
+    /// Couldn't determine.
+    Unknown,
 }
 
-impl ServiceHealth {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            healths: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// `systemctl show <unit> -p …` → UnitHealth.
+pub fn unit_health(unit: &str) -> io::Result<UnitHealth> {
+    let out = run(&[
+        "show",
+        unit,
+        "-p",
+        "ActiveState,SubState,Result,NRestarts,ExecMainStatus,UnitFileState,ActiveEnterTimestampMonotonic",
+        "--no-pager",
+    ])?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("systemctl show {unit} failed")));
+    }
+    let mut h = UnitHealth {
+        unit: unit.to_string(),
+        ..Default::default()
+    };
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(eq) = line.find('=') else { continue };
+        let k = &line[..eq];
+        let v = &line[eq + 1..];
+        match k {
+            "ActiveState" => h.active_state = v.to_string(),
+            "SubState" => h.sub_state = v.to_string(),
+            "Result" => h.result = v.to_string(),
+            "NRestarts" => h.n_restarts = v.parse().unwrap_or(0),
+            "ExecMainStatus" => h.exec_main_status = v.parse().unwrap_or(-1),
+            "UnitFileState" => h.unit_file_state = v.to_string(),
+            "ActiveEnterTimestampMonotonic" => h.active_enter_mono = v.parse().unwrap_or(0),
+            _ => {}
         }
     }
+    Ok(h)
+}
 
-    pub fn add_health(&mut self, item: Health) -> Result<(), ServiceHealthError> {
-        if item.name.trim().is_empty() {
-            return Err(ServiceHealthError::EmptyHealthName);
-        }
-        let id = item.id.clone();
-        if self.healths.contains_key(&id) {
-            return Err(ServiceHealthError::DuplicateHealth(id.clone()));
-        }
-        self.healths.insert(id, item);
-        Ok(())
-    }
+/// Health of all units matching a pattern — via list-units then
+/// per-unit show. Expensive for all units; use sparingly.
+pub fn health_of_units(units: &[String]) -> Vec<UnitHealth> {
+    units.iter().filter_map(|u| unit_health(u).ok()).collect()
+}
 
-    pub fn health_count(&self) -> usize {
-        self.healths.len()
+/// Summary counts by class.
+pub fn summarize(health: &[UnitHealth]) -> BTreeMap<HealthClass, usize> {
+    let mut m = BTreeMap::new();
+    for h in health {
+        *m.entry(h.class()).or_insert(0) += 1;
     }
-
-    pub fn get_health(&self, id: &str) -> Option<&Health> {
-        self.healths.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), ServiceHealthError> {
-        if event.subject.trim().is_empty() {
-            return Err(ServiceHealthError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn healths(&self) -> impl Iterator<Item = &Health> {
-        self.healths.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.healths.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ServiceHealthError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ServiceHealthError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ServiceHealthError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_health(Health {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(store)
-    }
+    m
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_health(id: &str, name: &str) -> Health {
-        Health {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn state_parse() {
+        assert_eq!(SystemState::parse("running"), SystemState::Running);
+        assert_eq!(SystemState::parse("degraded\n"), SystemState::Degraded);
+        assert_eq!(SystemState::parse("weird"), SystemState::Unknown);
+        assert!(SystemState::Running.is_ok());
+        assert!(SystemState::Degraded.is_ok());
+        assert!(!SystemState::Maintenance.is_ok());
+    }
+
+    #[test]
+    fn parse_failed_table() {
+        let out = "UNIT LOAD ACTIVE SUB DESCRIPTION\n\
+                   ● casper-md5check.service loaded failed failed casper-md5check Verify Live ISO checksums\n";
+        let v = parse_unit_table(out);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].unit, "casper-md5check.service");
+        assert_eq!(v[0].active, "failed");
+    }
+
+    #[test]
+    fn health_class() {
+        let mut h = UnitHealth {
+            active_state: "active".into(),
+            sub_state: "running".into(),
+            result: "success".into(),
+            ..Default::default()
+        };
+        assert_eq!(h.class(), HealthClass::Ok);
+        h.active_state = "failed".into();
+        assert_eq!(h.class(), HealthClass::Failed);
+        h.active_state = "activating".into();
+        assert_eq!(h.class(), HealthClass::Starting);
+        h.active_state = "inactive".into();
+        h.sub_state = "dead".into();
+        assert_eq!(h.class(), HealthClass::Inactive);
+    }
+
+    #[test]
+    fn live_system() {
+        if Command::new("systemctl").arg("--version").output().is_err() {
+            return;
         }
-    }
-
-    #[test]
-    fn test_create() {
-        let m = ServiceHealth::new("ServiceHealth");
-        assert_eq!(m.name, "ServiceHealth");
-        assert_eq!(m.health_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_health() {
-        let mut m = ServiceHealth::new("ServiceHealth");
-        m.add_health(sample_health("a1", "Alpha")).unwrap();
-        assert_eq!(m.health_count(), 1);
-        assert!(m.get_health("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = ServiceHealth::new("ServiceHealth");
-        assert!(m.add_health(sample_health("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = ServiceHealth::new("ServiceHealth");
-        m.add_health(sample_health("x", "One")).unwrap();
-        assert!(m.add_health(sample_health("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = ServiceHealth::new("ServiceHealth");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        let st = system_state().unwrap();
+        eprintln!("system state: {st:?}");
+        let failed = failed_units().unwrap();
+        eprintln!("{} failed units", failed.len());
+        for f in &failed {
+            let h = unit_health(&f.unit).unwrap();
+            eprintln!(
+                "{}: {:?} restarts={} result={}",
+                f.unit,
+                h.class(),
+                h.n_restarts,
+                h.result
+            );
+        }
+        // a known-good unit
+        if let Ok(h) = unit_health("dbus.service") {
+            eprintln!("dbus: {:?} {}", h.class(), h.sub_state);
+        }
     }
 }

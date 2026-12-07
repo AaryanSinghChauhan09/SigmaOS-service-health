@@ -1,164 +1,148 @@
-//! SigmaOS-service-health — CLI over the persistent health store.
+//! SigmaOS-service-health — service health CLI.
 //!
 //! Commands:
-//!   health add <id> <name> [kind] [detail]
-//!   health list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   status              overall system state + failed count
+//!   failed              list failed units
+//!   health <unit>       per-unit health detail
+//!   class <unit>        health class only
+//!   units <pattern>     health of all units matching pattern
+//!   summary [pattern]   class histogram
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SERVICE_HEALTH_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/service-health.db`.
+//! Env: SIGMAOS_SYSTEMCTL.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use service_health::{Event, Health, ServiceHealth};
+use service_health::{
+    failed_units, health_of_units, summarize, system_state, unit_health, HealthClass,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-service-health: {msg}");
-    ExitCode::FAILURE
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-service-health [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 health add <id> <name> [kind] [detail]\n\
-         \x20 health list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-service-health <status|failed|health|class|units|summary> ...");
+    ExitCode::from(2)
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SERVICE_HEALTH_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/service-health.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/service-health.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("service-health.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
+fn class_name(c: HealthClass) -> &'static str {
+    match c {
+        HealthClass::Ok => "ok",
+        HealthClass::Degraded => "degraded",
+        HealthClass::Failed => "failed",
+        HealthClass::Starting => "starting",
+        HealthClass::Inactive => "inactive",
+        HealthClass::Unknown => "unknown",
     }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match ServiceHealth::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "health" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_health(Health {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+    match cmd.as_str() {
+        "status" => {
+            let st = match system_state() {
+                Ok(s) => s,
+                Err(e) => return fail(e),
+            };
+            let failed = failed_units().unwrap_or_default();
+            println!("system: {:?}", st);
+            println!("failed units: {}", failed.len());
+            if !st.is_ok() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for it in store.healths() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+        }
+        "failed" => match failed_units() {
+            Ok(v) => {
+                if v.is_empty() {
+                    println!("no failed units");
                 }
+                for f in v {
+                    println!(
+                        "{}\t{} {} {}\t{}",
+                        f.unit, f.active, f.sub, f.load, f.description
+                    );
+                }
+                ExitCode::SUCCESS
             }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "health" => {
+            let Some(u) = args.get(1) else { return usage() };
+            match unit_health(u) {
+                Ok(h) => {
+                    println!("unit: {}", h.unit);
+                    println!("  class: {}", class_name(h.class()));
+                    println!("  active: {} ({})", h.active_state, h.sub_state);
+                    println!(
+                        "  result: {} restarts: {} exit: {}",
+                        h.result, h.n_restarts, h.exec_main_status
+                    );
+                    println!("  file-state: {}", h.unit_file_state);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "class" => {
+            let Some(u) = args.get(1) else { return usage() };
+            match unit_health(u) {
+                Ok(h) => {
+                    println!("{}", class_name(h.class()));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "units" | "summary" => {
+            let pat = args.get(1).map(String::as_str).unwrap_or("");
+            // enumerate candidate units via systemctl list-units
+            let out = std::process::Command::new(
+                std::env::var("SIGMAOS_SYSTEMCTL").unwrap_or_else(|_| "systemctl".into()),
+            )
+            .args([
+                "list-units",
+                "--all",
+                "--no-legend",
+                "--no-pager",
+                "--plain",
+            ])
+            .output();
+            let Ok(o) = out else {
+                return fail("systemctl failed");
+            };
+            let mut units = Vec::new();
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                let t = line.trim().trim_start_matches('●').trim_start();
+                let name = t.split_whitespace().next().unwrap_or("");
+                if !name.is_empty() && (pat.is_empty() || name.contains(pat)) {
+                    units.push(name.to_string());
                 }
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+            let health = health_of_units(&units);
+            if cmd == "units" {
+                for h in &health {
+                    println!(
+                        "{:<45} {:<10} {:<10} {}",
+                        h.unit,
+                        class_name(h.class()),
+                        h.active_state,
+                        h.sub_state
+                    );
+                }
+            } else {
+                let sums = summarize(&health);
+                for (c, n) in sums {
+                    println!("{:<10} {}", class_name(c), n);
                 }
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("healths: {}", store.health_count());
-            println!("events: {}", store.event_count());
+            ExitCode::SUCCESS
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
