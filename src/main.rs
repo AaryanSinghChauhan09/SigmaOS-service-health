@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-service-health — service health CLI.
 //!
 //! Commands:
