@@ -1,6 +1,6 @@
 ---
 name: sigmaos-service-health-maintenance
-description: Maintain SigmaOS-service-health (system): service health
+description: "Maintain SigmaOS-service-health (system): service health"
 ---
 
 # SigmaOS-service-health Maintenance & Parity Skill
