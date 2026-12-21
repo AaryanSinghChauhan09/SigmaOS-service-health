@@ -3,7 +3,7 @@ name = "SigmaOS-service-health"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "SigmaOS-service-health — Init System component for SigmaOS."
+description = "systemd service health monitoring"
 upstream = []
 
 [contract]
