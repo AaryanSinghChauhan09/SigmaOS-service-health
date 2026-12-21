@@ -1,6 +1,6 @@
 # SigmaOS-service-health
 
-- **Description:** service health
+- **Description:** SigmaOS-service-health — Init System component for SigmaOS.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~448 non-empty LOC
 - **Tests:** `tests/` present
