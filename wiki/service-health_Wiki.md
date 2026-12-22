@@ -4,7 +4,7 @@ service health
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-service-health`
 - **Maturity:** Implemented
 - **Language:** rust
 
