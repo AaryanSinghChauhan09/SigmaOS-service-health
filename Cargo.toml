@@ -3,7 +3,7 @@ name = "SigmaOS-service-health"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS service-health component - init_system"
+description = "systemd service health monitoring"
 
 [lib]
 name = "service_health"
