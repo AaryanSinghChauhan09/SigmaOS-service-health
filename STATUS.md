@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** service health
+- **Description:** systemd service health monitoring
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-service-health` · Version `0.1.0` · Kind `init_system` · Category `Init System`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
